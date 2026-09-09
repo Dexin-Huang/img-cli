@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Default OpenAI model is now `gpt-image-2.5-sunburst` (released 2026-09-08). `--model` overrides per call (e.g. `gpt-image-2.5-flare` for speed); `IMG_OPENAI_MODEL` sets the default. `--quality` accepts the new `xhigh` and `max` levels.
+
 ### Added
 - `img bundle <board>` — full brand asset ZIP from a brand board: SVG variants, favicons, app/PWA/store icons, social cards, webmanifest, palette, guidelines.
 - `img color-trace <image>` — flat icon art → crisp color-preserving SVG plus the full iOS/web raster icon set and zip. Auto-detects the palette (`--colors` to override), floods rounded corners full-bleed, traces each color as one smoothed potrace layer. Complements the silhouette-only `extract-mark`.

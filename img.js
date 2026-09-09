@@ -80,13 +80,15 @@ function spawnPython(candidate, args, options) {
   return spawnSync(candidate.command, [...candidate.args, ...args], options);
 }
 
-// Flip this when Gemini ships something better than gpt-image-2.
+// Flip this when Gemini ships something better than gpt-image-2.5.
 const DEFAULT_PROVIDER = 'openai';
 
 const PROVIDERS = {
   openai: {
     keyEnv: 'OPENAI_API_KEY',
-    model: 'gpt-image-2',
+    // gpt-image-2.5 (2026-09-08): sunburst = most capable generation/editing,
+    // flare = faster everyday model. Override per call with --model.
+    model: process.env.IMG_OPENAI_MODEL || 'gpt-image-2.5-sunburst',
     call: callOpenAI,
   },
   gemini: {
@@ -137,7 +139,8 @@ Output flags:
   --provider  openai (default) | gemini
   --size      1K | 2K | 4K | <W>x<H>     (default: style or 1K)
   --ratio     1:1, 16:9, 4:3, etc.        (default: style or 1:1)
-  --quality   low | medium | high | auto  (openai only, default: high)
+  --quality   low | medium | high | xhigh | max | auto  (openai only, default: high)
+  --model     Override the provider model (e.g. gpt-image-2.5-flare)
   -o          Output file path (default: output/<timestamp>.png)`);
     return;
   }
@@ -180,7 +183,7 @@ async function pickProvider(flags) {
     if (!key) { console.error('Aborted.'); process.exit(1); }
     process.env[provider.keyEnv] = key;
   }
-  return { name, ...provider, apiKey: process.env[provider.keyEnv] };
+  return { name, ...provider, model: flags.model || provider.model, apiKey: process.env[provider.keyEnv] };
 }
 
 async function promptAndSaveKey(keyEnv) {
@@ -574,7 +577,7 @@ async function extractMark(args) {
   const outputPng = outputSvg.replace(/\.svg$/i, '.png');
   fs.mkdirSync(path.dirname(outputSvg), { recursive: true });
 
-  console.error('[1/2] Asking gpt-image-2 to create a clean mark from the board...');
+  console.error('[1/2] Asking the image model to create a clean mark from the board...');
   const result = await provider.call({
     prompt: 'create a clean mark from this brand board. Render it large and centered as a pure solid black silhouette on a pure solid white background, with generous padding, vector-clean edges, no other elements.',
     images: [inputBoard],
@@ -974,7 +977,7 @@ function saveRef(args) {
 }
 
 // ============================================================
-// OPENAI (gpt-image-2)
+// OPENAI (gpt-image-2.5)
 // ============================================================
 
 async function callOpenAI({ prompt, images, size, ratio, quality, apiKey, model }) {
