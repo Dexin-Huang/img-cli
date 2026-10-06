@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Default OpenAI model is now `gpt-image-2.5-sunburst` (released 2026-09-08). `--model` overrides per call (e.g. `gpt-image-2.5-flare` for speed); `IMG_OPENAI_MODEL` sets the default. `--quality` accepts the new `xhigh` and `max` levels.
+- Gemini provider now defaults to `gemini-nano-banana-2.1` (Nano Banana 2.1, GA 2026-10-06), replacing `gemini-3.1-flash-image-preview` (shut down 2026-10-29). `IMG_GEMINI_MODEL` sets the default; `--model` overrides per call.
+- New `--thinking minimal|medium|high` flag for the Gemini provider (Nano Banana 2.1's configurable thinking level).
 
 ### Added
 - `img bundle <board>` — full brand asset ZIP from a brand board: SVG variants, favicons, app/PWA/store icons, social cards, webmanifest, palette, guidelines.

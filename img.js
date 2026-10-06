@@ -93,7 +93,9 @@ const PROVIDERS = {
   },
   gemini: {
     keyEnv: 'GEMINI_API_KEY',
-    model: 'gemini-3.1-flash-image-preview',
+    // Nano Banana 2.1 (2026-10-06, GA). It replaces gemini-3.1-flash-image(-preview),
+    // which shuts down 2026-10-29. Override per call with --model.
+    model: process.env.IMG_GEMINI_MODEL || 'gemini-nano-banana-2.1',
     call: callGemini,
   },
 };
@@ -140,7 +142,8 @@ Output flags:
   --size      1K | 2K | 4K | <W>x<H>     (default: style or 1K)
   --ratio     1:1, 16:9, 4:3, etc.        (default: style or 1:1)
   --quality   low | medium | high | xhigh | max | auto  (openai only, default: high)
-  --model     Override the provider model (e.g. gpt-image-2.5-flare)
+  --thinking  minimal | medium | high    (gemini only, default: the model's, medium)
+  --model     Override the provider model (e.g. gpt-image-2.5-flare, gemini-3-pro-image)
   -o          Output file path (default: output/<timestamp>.png)`);
     return;
   }
@@ -451,6 +454,7 @@ async function generate(args) {
     quality,
     apiKey: provider.apiKey,
     model: provider.model,
+    thinking: flags.thinking,
   });
 
   if (!result) { console.error('Generate failed'); process.exit(1); }
@@ -497,6 +501,7 @@ async function edit(args) {
     quality,
     apiKey: provider.apiKey,
     model: provider.model,
+    thinking: flags.thinking,
   });
 
   if (!result) { console.error('Edit failed'); process.exit(1); }
@@ -1082,7 +1087,7 @@ function buildMultipart(boundary, fields) {
 // GEMINI
 // ============================================================
 
-async function callGemini({ prompt, images, size, ratio, apiKey, model }) {
+async function callGemini({ prompt, images, size, ratio, apiKey, model, thinking }) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
   const parts = [];
@@ -1094,6 +1099,7 @@ async function callGemini({ prompt, images, size, ratio, apiKey, model }) {
   const generationConfig = {
     responseModalities: ['TEXT', 'IMAGE'],
     imageConfig: { imageSize: size, aspectRatio: ratio },
+    ...(thinking ? { thinkingConfig: { thinkingLevel: thinking } } : {}),
   };
 
   const result = await fetchJsonWithTimeout(url, {
