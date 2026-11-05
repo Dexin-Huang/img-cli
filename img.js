@@ -80,15 +80,15 @@ function spawnPython(candidate, args, options) {
   return spawnSync(candidate.command, [...candidate.args, ...args], options);
 }
 
-// Flip this when Gemini ships something better than gpt-image-2.5.
-const DEFAULT_PROVIDER = 'openai';
+// Flip this (or set IMG_PROVIDER) when another provider ships something better.
+const DEFAULT_PROVIDER = process.env.IMG_PROVIDER || 'openai';
 
 const PROVIDERS = {
   openai: {
     keyEnv: 'OPENAI_API_KEY',
-    // gpt-image-2.5 (2026-09-08): sunburst = most capable generation/editing,
-    // flare = faster everyday model. Override per call with --model.
-    model: process.env.IMG_OPENAI_MODEL || 'gpt-image-2.5-sunburst',
+    // gpt-image-2.6 (Images 2.6, 2026-11-04): sunburst = highest quality and edit
+    // consistency, flare = fast. Override per call with --model.
+    model: process.env.IMG_OPENAI_MODEL || 'gpt-image-2.6-sunburst',
     call: callOpenAI,
   },
   gemini: {
@@ -98,9 +98,18 @@ const PROVIDERS = {
     model: process.env.IMG_GEMINI_MODEL || 'gemini-nano-banana-2.1',
     call: callGemini,
   },
+  codex: {
+    // No API key: drives `codex exec` and its built-in image_gen tool on the Codex
+    // (ChatGPT) login. --model / IMG_CODEX_MODEL pick the Codex agent model that
+    // calls the tool; the image model itself is chosen by Codex.
+    keyEnv: null,
+    model: process.env.IMG_CODEX_MODEL || null,
+    call: callCodex,
+  },
 };
 
 const REPEATABLE = new Set(['mod', 'ref', 'sref', 'no']);
+const BOOLEAN_FLAGS = new Set(['transparent']);
 const IMAGE_EXT = /\.(png|jpe?g|webp)$/i;
 
 async function main() {
@@ -138,12 +147,14 @@ Composition flags (generate):
   --no PHRASE       Negative prompt phrase (repeatable)
 
 Output flags:
-  --provider  openai (default) | gemini
-  --size      1K | 2K | 4K | <W>x<H>     (default: style or 1K)
+  --provider  openai (default) | gemini | codex   (or IMG_PROVIDER)
+  --size      1K | 2K | 4K | <W>x<H>     (default: style or 1K; codex: ignored, ~1.2K)
   --ratio     1:1, 16:9, 4:3, etc.        (default: style or 1:1)
   --quality   low | medium | high | xhigh | max | auto  (openai only, default: high)
   --thinking  minimal | medium | high    (gemini only, default: the model's, medium)
-  --model     Override the provider model (e.g. gpt-image-2.5-flare, gemini-3-pro-image)
+  --model     Override the provider model (e.g. gpt-image-2.6-flare; codex: the agent model)
+  --transparent                          Transparent background (codex only)
+  --n N       Generate N variants, saved as <name>-1.png … <name>-N.png (default: 1)
   -o          Output file path (default: output/<timestamp>.png)`);
     return;
   }
@@ -176,8 +187,8 @@ const KEY_HINTS = {
 async function pickProvider(flags) {
   const name = flags.provider || DEFAULT_PROVIDER;
   const provider = PROVIDERS[name];
-  if (!provider) { console.error(`Unknown provider "${name}". Use openai or gemini.`); process.exit(1); }
-  if (!process.env[provider.keyEnv]) {
+  if (!provider) { console.error(`Unknown provider "${name}". Use ${Object.keys(PROVIDERS).join(', ')}.`); process.exit(1); }
+  if (provider.keyEnv && !process.env[provider.keyEnv]) {
     if (!process.stdin.isTTY) {
       console.error(`Missing ${provider.keyEnv}. Run 'img init' or set the env var.`);
       process.exit(1);
@@ -186,7 +197,7 @@ async function pickProvider(flags) {
     if (!key) { console.error('Aborted.'); process.exit(1); }
     process.env[provider.keyEnv] = key;
   }
-  return { name, ...provider, model: flags.model || provider.model, apiKey: process.env[provider.keyEnv] };
+  return { name, ...provider, model: flags.model || provider.model, apiKey: provider.keyEnv ? process.env[provider.keyEnv] : null };
 }
 
 async function promptAndSaveKey(keyEnv) {
@@ -438,7 +449,8 @@ async function generate(args) {
 
   const provider = await pickProvider(flags);
   const output = flags.o || autoOutput('gen');
-  const quality = flags.quality || 'high';
+  const n = parseVariantCount(flags.n);
+  const quality = providerQuality(provider, flags);
 
   const assembled = assemblePrompt({ userPrompt, flags, allowRefs: true });
 
@@ -446,32 +458,67 @@ async function generate(args) {
   if (assembled.refImages.length) console.error(`  Refs: ${assembled.refImages.length} image(s)`);
   console.error(`  Size: ${assembled.size}, Ratio: ${assembled.ratio}`);
 
-  const result = await provider.call({
-    prompt: assembled.fullPrompt,
-    images: assembled.refImages,
-    size: assembled.size,
-    ratio: assembled.ratio,
-    quality,
-    apiKey: provider.apiKey,
-    model: provider.model,
-    thinking: flags.thinking,
+  await renderVariants({
+    provider, output, n,
+    request: {
+      mode: 'generate',
+      prompt: assembled.fullPrompt,
+      images: assembled.refImages,
+      size: assembled.size,
+      ratio: assembled.ratio,
+      quality,
+      transparent: transparentFlag(provider, flags),
+      apiKey: provider.apiKey,
+      model: provider.model,
+      thinking: flags.thinking,
+    },
+    meta: {
+      command: 'generate',
+      prompt: userPrompt,
+      fullPrompt: assembled.fullPrompt,
+      style: flags.style || null,
+      mods: flags.mod || [],
+      refs: assembled.refImages,
+      no: assembled.negatives,
+      size: assembled.size,
+      ratio: assembled.ratio,
+      quality,
+      provider: provider.name,
+      model: provider.model,
+    },
   });
+}
 
-  if (!result) { console.error('Generate failed'); process.exit(1); }
-  saveImageWithSidecar(output, result, {
-    command: 'generate',
-    prompt: userPrompt,
-    fullPrompt: assembled.fullPrompt,
-    style: flags.style || null,
-    mods: flags.mod || [],
-    refs: assembled.refImages,
-    no: assembled.negatives,
-    size: assembled.size,
-    ratio: assembled.ratio,
-    quality,
-    provider: provider.name,
-    model: provider.model,
-  });
+// One provider call per variant; each variant gets its own image + sidecar.
+async function renderVariants({ provider, output, n, request, meta }) {
+  for (let i = 1; i <= n; i++) {
+    const out = n > 1 ? output.replace(/(\.[^./]+)?$/, ext => `-${i}${ext || '.png'}`) : output;
+    if (n > 1) console.error(`  Variant ${i}/${n}`);
+    const result = await provider.call(request);
+    if (!result) { console.error(`${meta.command === 'edit' ? 'Edit' : 'Generate'} failed`); process.exit(1); }
+    // Providers return a Buffer, or { image, model, extra } when they know more.
+    const { image, model, extra } = Buffer.isBuffer(result) ? { image: result } : result;
+    saveImageWithSidecar(out, image, { ...meta, model: model || meta.model, extra });
+  }
+}
+
+function parseVariantCount(value) {
+  if (value === undefined) return 1;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1 || n > 10) { console.error('--n must be an integer from 1 to 10.'); process.exit(1); }
+  return n;
+}
+
+function providerQuality(provider, flags) {
+  if (provider.name !== 'codex') return flags.quality || 'high';
+  if (flags.quality) console.error('  Note: --quality is ignored by the codex provider (Codex picks it).');
+  return null;
+}
+
+function transparentFlag(provider, flags) {
+  if (!flags.transparent) return false;
+  if (provider.name !== 'codex') console.error(`  Note: --transparent is codex-only; ignored for ${provider.name}.`);
+  return provider.name === 'codex';
 }
 
 // ============================================================
@@ -486,38 +533,43 @@ async function edit(args) {
 
   const provider = await pickProvider(flags);
   const output = flags.o || autoOutput('edit');
-  const quality = flags.quality || 'high';
+  const n = parseVariantCount(flags.n);
+  const quality = providerQuality(provider, flags);
 
   const assembled = assemblePrompt({ userPrompt, flags, allowRefs: false });
 
   console.error(`[${provider.name}] Editing: ${imagePath}`);
   console.error(`  Instruction: "${assembled.fullPrompt.slice(0, 100)}${assembled.fullPrompt.length > 100 ? '...' : ''}"`);
 
-  const result = await provider.call({
-    prompt: assembled.fullPrompt,
-    images: [imagePath],
-    size: assembled.size,
-    ratio: assembled.ratio,
-    quality,
-    apiKey: provider.apiKey,
-    model: provider.model,
-    thinking: flags.thinking,
-  });
-
-  if (!result) { console.error('Edit failed'); process.exit(1); }
-  saveImageWithSidecar(output, result, {
-    command: 'edit',
-    prompt: userPrompt,
-    fullPrompt: assembled.fullPrompt,
-    style: null,
-    mods: flags.mod || [],
-    refs: [],
-    no: assembled.negatives,
-    size: assembled.size,
-    ratio: assembled.ratio,
-    quality,
-    provider: provider.name,
-    model: provider.model,
+  await renderVariants({
+    provider, output, n,
+    request: {
+      mode: 'edit',
+      prompt: assembled.fullPrompt,
+      images: [imagePath],
+      size: assembled.size,
+      ratio: assembled.ratio,
+      quality,
+      transparent: transparentFlag(provider, flags),
+      apiKey: provider.apiKey,
+      model: provider.model,
+      thinking: flags.thinking,
+    },
+    meta: {
+      command: 'edit',
+      source: imagePath,
+      prompt: userPrompt,
+      fullPrompt: assembled.fullPrompt,
+      style: null,
+      mods: flags.mod || [],
+      refs: [],
+      no: assembled.negatives,
+      size: assembled.size,
+      ratio: assembled.ratio,
+      quality,
+      provider: provider.name,
+      model: provider.model,
+    },
   });
 }
 
@@ -1125,6 +1177,235 @@ async function callGemini({ prompt, images, size, ratio, apiKey, model, thinking
 }
 
 // ============================================================
+// CODEX (built-in image_gen through `codex exec`; Codex login, no API key)
+// ============================================================
+
+const CODEX_BIN = process.env.IMG_CODEX_BIN || 'codex';
+const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+
+async function callCodex({ mode, prompt, images, ratio, transparent, model }) {
+  const version = codexVersion();
+  if (!version) {
+    console.error(`Codex CLI not found (${CODEX_BIN}). Install it with 'npm i -g @openai/codex', then run 'codex login'.`);
+    return null;
+  }
+  const refs = images.map(p => path.resolve(p));
+  const missing = refs.find(p => !fs.existsSync(p));
+  if (missing) { console.error(`Image not found: ${missing}`); return null; }
+
+  const timeoutSec = Number(process.env.IMG_CODEX_TIMEOUT) || 300;
+  // The agent gets an empty scratch workspace and a read-only sandbox: it only needs
+  // to call image_gen, which saves into $CODEX_HOME/generated_images/<session>/.
+  const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'img-codex-'));
+  const args = [
+    'exec', '--json', '--color', 'never', '--skip-git-repo-check',
+    '--ignore-user-config', '--sandbox', 'read-only', '-C', workdir,
+    '-c', 'model_reasoning_effort="low"',
+  ];
+  if (model) args.push('-m', model);
+  // Attached so the agent sees them; it passes the same paths to image_gen.
+  for (const ref of refs) args.push('-i', ref);
+
+  const started = Date.now();
+  let run;
+  try {
+    run = await runCodexExec(args, codexInstruction({ mode, prompt, refs, ratio, transparent }), timeoutSec * 1000);
+  } finally {
+    fs.rmSync(workdir, { recursive: true, force: true });
+  }
+  const seconds = Math.round((Date.now() - started) / 1000);
+
+  if (run.spawnError) { console.error(`Could not start Codex (${CODEX_BIN}): ${run.spawnError}`); return null; }
+  if (run.timedOut) { console.error(`codex exec timed out after ${timeoutSec}s (set IMG_CODEX_TIMEOUT to wait longer).`); return null; }
+  if (!run.threadId) {
+    console.error(`codex exec failed (exit ${run.code}) before starting a session.`);
+    reportCodexDiagnostics(run);
+    return null;
+  }
+
+  const session = readCodexSession(run.threadId);
+  const generated = codexGeneratedImages(run.threadId, session);
+  if (!generated.length) {
+    console.error(`Codex produced no image (session ${run.threadId}, exit ${run.code}, ${seconds}s).`);
+    for (const failure of session.failures) console.error(`  image_gen failure: ${failure}`);
+    reportCodexDiagnostics(run);
+    console.error("  Check 'codex login status' and your Codex usage limits.");
+    return null;
+  }
+  if (generated.length > 1) console.error(`  Note: Codex made ${generated.length} images; keeping the last.`);
+  const pick = generated[generated.length - 1];
+  const image = fs.readFileSync(pick.path);
+  const dims = pngSize(image);
+  const pixels = dims ? `${dims.width}x${dims.height}` : null;
+  console.error(`  Codex: ${seconds}s, ${pixels || 'unknown size'}`);
+  return {
+    image,
+    model: 'codex image_gen',
+    extra: {
+      codex: {
+        version: session.cliVersion || version,
+        agentModel: session.agentModel || model || null,
+        session: run.threadId,
+        source: pick.path,
+        revisedPrompt: pick.revisedPrompt ?? null,
+        transparentBackground: pick.transparentBackground ?? transparent,
+        pixels,
+        seconds,
+      },
+    },
+  };
+}
+
+function codexVersion() {
+  const { spawnSync } = require('child_process');
+  const r = spawnSync(CODEX_BIN, ['--version'], { encoding: 'utf8' });
+  if (r.error || r.status !== 0) return null;
+  return r.stdout.trim().replace(/^codex-cli\s+/, '');
+}
+
+function codexInstruction({ mode, prompt, refs, ratio, transparent }) {
+  const imagePrompt = mode === 'edit'
+    ? `Edit the referenced image: ${prompt}\n\nChange only what this instruction asks for; keep everything else (subject identity, pose, framing, colors, lighting, style) the same.`
+    : prompt;
+  const refLine = refs.length
+    ? `- referenced_image_paths: ${JSON.stringify(refs)} (${mode === 'edit' ? 'the image to edit' : 'reference images for subject and style'}; the same files are attached for you to see)`
+    : '- omit referenced_image_paths and num_last_images_to_include (this is a brand-new image)';
+  const [w, h] = String(ratio).split(':').map(Number);
+  const orientation = !(w && h) || w === h ? 'square' : w > h ? 'landscape' : 'portrait';
+  return [
+    'You are a non-interactive image renderer driven by a script.',
+    'Call the built-in image generation tool (image_gen) exactly once with the arguments below, then reply "done".',
+    'Do not run shell commands, read or write files, open skills, call any other tool, or ask questions.',
+    '',
+    'Arguments:',
+    '- prompt: the text inside <image_prompt>, copied verbatim (do not shorten, rewrite, or add to it)',
+    `- transparent_background: ${transparent ? 'true' : 'false'}`,
+    refLine,
+    '',
+    '<image_prompt>',
+    imagePrompt,
+    '',
+    `Aspect ratio: ${ratio} (${orientation}).${transparent ? ' Transparent background, no backdrop.' : ''}`,
+    '</image_prompt>',
+  ].join('\n');
+}
+
+function runCodexExec(args, instruction, timeoutMs) {
+  const { spawn } = require('child_process');
+  return new Promise(resolve => {
+    const run = { code: null, timedOut: false, threadId: null, messages: [], errors: [], stderr: '' };
+    // Own process group so a timeout or Ctrl-C takes down codex and everything it spawned.
+    const child = spawn(CODEX_BIN, args, { stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const killGroup = signal => {
+      try { process.kill(-child.pid, signal); } catch { try { child.kill(signal); } catch {} }
+    };
+    const timer = setTimeout(() => {
+      run.timedOut = true;
+      killGroup('SIGTERM');
+      setTimeout(() => killGroup('SIGKILL'), 5000).unref();
+    }, timeoutMs);
+    const onSigint = () => { killGroup('SIGTERM'); process.exit(130); };
+    process.once('SIGINT', onSigint);
+    const finish = extra => {
+      clearTimeout(timer);
+      process.removeListener('SIGINT', onSigint);
+      resolve({ ...run, ...extra });
+    };
+
+    const handleLine = line => {
+      let ev;
+      try { ev = JSON.parse(line); } catch { return; }
+      if (ev.type === 'thread.started') {
+        run.threadId = ev.thread_id;
+        console.error(`  Codex session ${ev.thread_id}`);
+      } else if (ev.type === 'item.completed' && ev.item?.type === 'agent_message' && ev.item.text) {
+        run.messages.push(ev.item.text);
+      } else if (ev.type === 'error' || ev.type === 'turn.failed') {
+        run.errors.push(ev.message || ev.error?.message || JSON.stringify(ev));
+      }
+    };
+    let buf = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', chunk => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        handleLine(buf.slice(0, nl));
+        buf = buf.slice(nl + 1);
+      }
+    });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', chunk => { run.stderr = (run.stderr + chunk).slice(-4000); });
+    child.on('error', err => finish({ spawnError: err.message }));
+    child.on('close', code => {
+      if (buf.trim()) handleLine(buf);
+      finish({ code });
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(instruction);
+  });
+}
+
+function reportCodexDiagnostics(run) {
+  for (const err of run.errors) console.error(`  codex error: ${err}`);
+  const last = run.messages[run.messages.length - 1];
+  if (last) console.error(`  codex said: ${last.slice(0, 500)}`);
+  const stderr = run.stderr.trim().split('\n').slice(-15).join('\n');
+  if (stderr) console.error(stderr);
+}
+
+// The rollout records each image_gen call (saved path, revised prompt, failures)
+// plus the CLI version and agent model. Codex files it under the local date.
+function readCodexSession(threadId) {
+  const session = { cliVersion: null, agentModel: null, images: [], failures: [] };
+  const file = findCodexRollout(threadId);
+  if (!file) return session;
+  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+    if (!line) continue;
+    let rec;
+    try { rec = JSON.parse(line); } catch { continue; }
+    const p = rec.payload || {};
+    if (rec.type === 'session_meta') session.cliVersion = p.cli_version || session.cliVersion;
+    else if (rec.type === 'turn_context') session.agentModel = p.model || session.agentModel;
+    else if (p.type === 'item_completed' && p.item?.kind === 'image_gen.generation') {
+      const it = p.item;
+      if (it.status === 'completed' && it.savedPath && fs.existsSync(it.savedPath)) {
+        session.images.push({ path: it.savedPath, revisedPrompt: it.revisedPrompt, transparentBackground: it.transparentBackground });
+      } else {
+        session.failures.push(typeof it.failure === 'string' ? it.failure : JSON.stringify(it.failure ?? it.status));
+      }
+    }
+  }
+  return session;
+}
+
+function findCodexRollout(threadId) {
+  for (const daysBack of [0, 1]) {
+    const d = new Date(Date.now() - daysBack * 86400000);
+    const dir = path.join(CODEX_HOME, 'sessions', String(d.getFullYear()),
+      String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0'));
+    const hit = fs.existsSync(dir) && fs.readdirSync(dir).find(f => f.endsWith(`-${threadId}.jsonl`));
+    if (hit) return path.join(dir, hit);
+  }
+  return null;
+}
+
+function codexGeneratedImages(threadId, session) {
+  if (session.images.length) return session.images;
+  const dir = path.join(CODEX_HOME, 'generated_images', threadId);
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir)
+    .filter(f => IMAGE_EXT.test(f))
+    .map(f => ({ path: path.join(dir, f), mtime: fs.statSync(path.join(dir, f)).mtimeMs }))
+    .sort((a, b) => a.mtime - b.mtime);
+}
+
+function pngSize(buf) {
+  if (buf.length < 24 || buf.readUInt32BE(0) !== 0x89504e47) return null;
+  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+}
+
+// ============================================================
 // UTILS
 // ============================================================
 
@@ -1176,7 +1457,7 @@ function parseArgs(argv) {
     if (arg.startsWith('--')) {
       const key = arg.slice(2);
       const next = argv[i + 1];
-      const value = (next && !next.startsWith('--') && next !== '-o') ? (i++, next) : true;
+      const value = (!BOOLEAN_FLAGS.has(key) && next && !next.startsWith('--') && next !== '-o') ? (i++, next) : true;
       if (REPEATABLE.has(key)) {
         flags[key] ||= [];
         flags[key].push(value);
@@ -1212,6 +1493,7 @@ function saveImageWithSidecar(imagePath, image, meta) {
 function writeSidecar(imagePath, meta) {
   const sidecar = {
     command: meta.command,
+    source: meta.source,
     prompt: meta.prompt,
     fullPrompt: meta.fullPrompt,
     style: meta.style,
@@ -1223,6 +1505,7 @@ function writeSidecar(imagePath, meta) {
     quality: meta.quality,
     provider: meta.provider,
     model: meta.model,
+    ...meta.extra,
     flagged: false,
     ts: new Date().toISOString(),
   };
